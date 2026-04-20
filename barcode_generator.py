@@ -1,0 +1,446 @@
+"""
+Simple Barcode Generator using python-barcode library.
+
+This module provides functionality to generate unique barcodes with OSG prefix.
+"""
+
+from barcode import Code128
+from barcode.writer import ImageWriter
+import os
+import uuid
+import random
+import time
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, List
+import csv
+import mysql.connector
+from mysql.connector import Error
+from reportlab.graphics.barcode import code128
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+
+# Database Configuration - Use environment variables for security
+DB_CONFIG = {
+    'host': os.getenv('MYSQL_HOST', '1.7.139.173'),
+    'user': os.getenv('MYSQL_USER', 'OSGCORER'),
+    'password': os.getenv('MYSQL_PASSWORD', 'OSG@9123'),
+    'database': os.getenv('MYSQL_DB', 'osg_database_testing'),
+    'port': int(os.getenv('MYSQL_PORT', 3306)),
+    'charset': 'utf8mb4',
+    'collation': 'utf8mb4_unicode_ci'
+}
+
+PDF_PAGE_SIZE = A4
+PDF_MARGIN_X = 24
+PDF_MARGIN_Y = 24
+PDF_COLUMNS = 3
+PDF_BARCODE_WIDTH = 150
+PDF_BARCODE_HEIGHT = 36
+PDF_LABEL_GAP = 10
+PDF_CELL_HEIGHT = 72
+
+
+def to_base36(number: int) -> str:
+    """
+    Convert integer to uppercase base36 string.
+    """
+    if number == 0:
+        return "0"
+    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    digits = []
+    while number > 0:
+        number, remainder = divmod(number, 36)
+        digits.append(alphabet[remainder])
+    return "".join(reversed(digits))
+
+
+def get_db_connection():
+    """
+    Create and return a MySQL database connection.
+
+    Returns:
+        mysql.connector.connection.MySQLConnection: Database connection object.
+
+    Raises:
+        Error: If connection fails.
+    """
+    try:
+        connection = mysql.connector.connect(**DB_CONFIG)
+        return connection
+    except Error as e:
+        print(f"Error connecting to MySQL: {e}")
+        raise
+
+
+def save_barcode_to_db(
+    barcode_id: str,
+    bagtype: str,
+    is_active: int = 1,
+    in_use: int = 0,
+    current_cycle_id: Optional[int] = None,
+) -> Optional[int]:
+    """
+    Save a generated barcode to the barcode_master_table.
+
+    Args:
+        barcode_id: The generated barcode identifier (varchar(64)).
+        bagtype: The bag type identifier (varchar(50)). Must be one of: "B2B", "B2C", "BAIL".
+        is_active: Active status (1 for active, 0 for inactive). Default is 1.
+        in_use: Whether barcode is currently in use (1/0). Default is 0.
+        current_cycle_id: Current cycle reference or None.
+
+    Returns:
+        Optional[int]: The ID of the inserted record, or None if insertion fails.
+    """
+    connection = None
+    cursor = None
+    try:
+        # Validate bagtype
+        valid_bagtypes = ["B2B", "B2C", "BAIL"]
+        if bagtype not in valid_bagtypes:
+            raise ValueError(f"bagtype must be one of {valid_bagtypes}, got: {bagtype}")
+
+        connection = get_db_connection()
+        cursor = connection.cursor()
+
+        # SQL query to insert barcode record
+        insert_query = """
+            INSERT INTO barcode_master_table
+            (barcode_id, bagtype, is_active, in_use, current_cycle_id, created_at)
+            VALUES (%s, %s, %s, %s, %s, NOW())
+        """
+
+        # Execute insert
+        cursor.execute(
+            insert_query,
+            (barcode_id, bagtype, is_active, in_use, current_cycle_id),
+        )
+        connection.commit()
+
+        # Get the inserted record ID
+        record_id = cursor.lastrowid
+        print(f"Saved barcode '{barcode_id}' to database with ID: {record_id}")
+
+        return record_id
+
+    except Error as e:
+        print(f"Error saving barcode to database: {e}")
+        if connection:
+            connection.rollback()
+        return None
+
+    finally:
+        if cursor:
+            cursor.close()
+        if connection and connection.is_connected():
+            connection.close()
+
+
+def get_downloads_folder() -> str:
+    """
+    Get the Downloads folder path for the current user.
+
+    Returns:
+        str: Path to the Downloads folder.
+    """
+    home = Path.home()
+    downloads = home / "Downloads"
+    return str(downloads)
+
+
+def generate_unique_barcode(
+    prefix: str = "OSG",
+    output_dir: Optional[str] = None,
+    use_timestamp: bool = True,
+    bagtype: str = "B2B",
+    save_to_db: bool = True,
+) -> tuple[str, str]:
+    """
+    Generate a unique barcode with automatic unique identifier.
+
+    Args:
+        prefix: Prefix for the barcode data. Default is "Nit".
+               Set to empty string "" to disable prefix.
+        output_dir: Directory to save the barcode image. 
+                   If None, defaults to Downloads folder.
+        use_timestamp: If True, uses timestamp for uniqueness. If False, uses UUID.
+        bagtype: Bag type for database record. Must be one of: "B2B", "B2C", "BAIL". Default is "B2B".
+        save_to_db: If True, saves barcode to database. Default is True.
+
+    Returns:
+        tuple[str, str]: A tuple containing (barcode_data, output_path).
+
+    Example:
+        >>> data, path = generate_unique_barcode(bagtype="B2C")
+        >>> print(f"Generated barcode: {data} at {path}")
+    """
+    # Use Downloads folder by default
+    if output_dir is None:
+        output_dir = get_downloads_folder()
+    
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Generate unique token and retry on DB uniqueness conflicts.
+    max_attempts = 10
+    attempt = 0
+    barcode_data = ""
+    db_saved = not save_to_db
+    while attempt < max_attempts:
+        attempt += 1
+
+        # Generate a fixed 5-character base36 identifier for compact tokens.
+        # Final format with default prefix becomes OSGXXXXX (8 chars total).
+        if use_timestamp:
+            unique_id = to_base36(random.randint(0, (36 ** 5) - 1)).zfill(5)
+        else:
+            unique_id = to_base36(uuid.uuid4().int % (36 ** 5)).zfill(5)
+
+        # Create barcode data
+        barcode_data = f"{prefix}{unique_id}" if prefix else unique_id
+
+        if not save_to_db:
+            break
+
+        insert_id = save_barcode_to_db(barcode_data, bagtype=bagtype, is_active=1)
+        if insert_id is not None:
+            db_saved = True
+            break
+
+    if not db_saved:
+        raise RuntimeError("Could not generate a unique barcode token after multiple attempts.")
+
+    # Generate barcode with lower density for better scanner reliability.
+    writer = ImageWriter()
+    writer.set_options({
+        'module_width': 0.30,   # wider bars -> easier decoding
+        'module_height': 14.0,  # taller bars improve scan angle tolerance
+        'font_size': 10,
+        'quiet_zone': 6.0,      # larger margins required by many scanners
+        'text_distance': 2.0,
+    })
+    code = Code128(barcode_data, writer=writer)
+    output_path = os.path.join(output_dir, f"barcode_{barcode_data}.png")
+    
+    # Remove extension from path (save method automatically adds .png)
+    save_path = output_path
+    if save_path.endswith(".png"):
+        save_path = save_path[:-4]
+    
+    # Generate and save barcode
+    code.save(os.path.join(output_dir, os.path.basename(save_path)))
+    
+    # Return the full path with extension
+    final_path = os.path.join(output_dir, os.path.basename(save_path) + ".png")
+
+    return barcode_data, final_path
+
+
+def generate_unique_barcode_value(
+    prefix: str = "OSG",
+    use_timestamp: bool = True,
+    bagtype: str = "B2B",
+    save_to_db: bool = True,
+) -> str:
+    """
+    Generate only the unique barcode value without writing a PNG file.
+    """
+    max_attempts = 10
+    attempt = 0
+    barcode_data = ""
+    db_saved = not save_to_db
+
+    while attempt < max_attempts:
+        attempt += 1
+        if use_timestamp:
+            unique_id = to_base36(random.randint(0, (36 ** 5) - 1)).zfill(5)
+        else:
+            unique_id = to_base36(uuid.uuid4().int % (36 ** 5)).zfill(5)
+
+        barcode_data = f"{prefix}{unique_id}" if prefix else unique_id
+
+        if not save_to_db:
+            return barcode_data
+
+        insert_id = save_barcode_to_db(barcode_data, bagtype=bagtype, is_active=1)
+        if insert_id is not None:
+            db_saved = True
+            break
+
+    if not db_saved:
+        raise RuntimeError("Could not generate a unique barcode token after multiple attempts.")
+
+    return barcode_data
+
+
+def get_a4_barcode_capacity() -> int:
+    """
+    Return how many barcode cells fit on one A4 page.
+    """
+    _, page_height = PDF_PAGE_SIZE
+    usable_height = page_height - (2 * PDF_MARGIN_Y)
+    rows = max(1, int(usable_height // PDF_CELL_HEIGHT))
+    return rows * PDF_COLUMNS
+
+
+def create_a4_barcode_pdf(
+    barcode_values: List[str],
+    pdf_filename: Optional[str] = None,
+) -> str:
+    """
+    Create a single-page A4 PDF with barcodes laid out in a 3-column grid.
+    """
+    downloads_folder = get_downloads_folder()
+    if pdf_filename is None:
+        timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
+        pdf_filename = f"barcodes_a4_{timestamp}.pdf"
+
+    pdf_path = os.path.join(downloads_folder, pdf_filename)
+    page_width, page_height = PDF_PAGE_SIZE
+    usable_width = page_width - (2 * PDF_MARGIN_X)
+    column_width = usable_width / PDF_COLUMNS
+    rows_per_page = max(1, int((page_height - (2 * PDF_MARGIN_Y)) // PDF_CELL_HEIGHT))
+
+    pdf = canvas.Canvas(pdf_path, pagesize=PDF_PAGE_SIZE)
+
+    for index, barcode_value in enumerate(barcode_values[: rows_per_page * PDF_COLUMNS]):
+        column = index % PDF_COLUMNS
+        row = index // PDF_COLUMNS
+        x = PDF_MARGIN_X + (column * column_width) + ((column_width - PDF_BARCODE_WIDTH) / 2)
+        y_top = page_height - PDF_MARGIN_Y - (row * PDF_CELL_HEIGHT)
+        barcode_y = y_top - PDF_BARCODE_HEIGHT
+        label_y = barcode_y - PDF_LABEL_GAP
+
+        barcode = code128.Code128(
+            barcode_value,
+            barWidth=0.8,
+            barHeight=PDF_BARCODE_HEIGHT,
+            humanReadable=False,
+        )
+        barcode.drawOn(pdf, x, barcode_y)
+        pdf.setFont("Helvetica", 9)
+        pdf.drawCentredString(x + (PDF_BARCODE_WIDTH / 2), label_y, barcode_value)
+
+    pdf.save()
+    return pdf_path
+
+
+def create_barcodes_zip(barcode_paths: List[str], zip_filename: Optional[str] = None) -> str:
+    """
+    Create a ZIP file containing all barcode PNG files.
+
+    Args:
+        barcode_paths: List of file paths to barcode PNG files.
+        zip_filename: Name of the ZIP file. If None, generates a timestamped name.
+
+    Returns:
+        str: Path to the created ZIP file.
+    """
+    downloads_folder = get_downloads_folder()
+    
+    # Generate ZIP filename if not provided
+    if zip_filename is None:
+        timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
+        zip_filename = f"barcodes_{timestamp}.zip"
+    
+    zip_path = os.path.join(downloads_folder, zip_filename)
+    
+    # Create ZIP file and add all barcode images
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        for barcode_path in barcode_paths:
+            if os.path.exists(barcode_path):
+                # Add file to ZIP with just the filename (not full path)
+                zipf.write(barcode_path, os.path.basename(barcode_path))
+    
+    return zip_path
+
+
+def generate_long_alphanumeric(length: int = 40) -> str:
+    """
+    Generate a long alphanumeric value for business/reference data.
+
+    Args:
+        length: Length of the generated string.
+
+    Returns:
+        str: Random uppercase alphanumeric string.
+    """
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    return "".join(random.choice(alphabet) for _ in range(length))
+
+
+def save_barcode_mapping_csv(
+    records: List[dict],
+    csv_filename: Optional[str] = None,
+) -> str:
+    """
+    Save barcode-token to long-data mappings in a CSV file.
+
+    Args:
+        records: List of dicts with token mapping data.
+        csv_filename: Optional custom filename.
+
+    Returns:
+        str: Path of generated CSV file.
+    """
+    downloads_folder = get_downloads_folder()
+
+    if csv_filename is None:
+        timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
+        csv_filename = f"barcode_mapping_{timestamp}.csv"
+
+    csv_path = os.path.join(downloads_folder, csv_filename)
+    fieldnames = ["barcode_token", "long_alphanumeric_data", "bagtype"]
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(records)
+
+    return csv_path
+
+
+if __name__ == "__main__":
+    # Generate only the number of barcodes that fits on one A4 page.
+    count = get_a4_barcode_capacity()
+    bagtype = "B2B"  # Can be changed to "B2C" or "BAIL" as needed
+    print(f"Generating {count} scan-friendly barcodes on one A4 PDF page with bagtype: {bagtype}...")
+    print("=" * 50)
+
+    barcode_values: List[str] = []
+    barcode_mappings: List[dict] = []
+
+    for i in range(count):
+        token = generate_unique_barcode_value(
+            use_timestamp=True,
+            bagtype=bagtype,
+            save_to_db=True,
+        )
+        barcode_values.append(token)
+
+        long_data = generate_long_alphanumeric(length=40)
+        barcode_mappings.append(
+            {
+                "barcode_token": token,
+                "long_alphanumeric_data": long_data,
+                "bagtype": bagtype,
+            }
+        )
+
+        print(f"Barcode {i+1}/{count}: token={token} -> data={long_data}")
+        # Small delay to ensure unique timestamps and reduce collision chance
+        if i < count - 1:
+            time.sleep(0.02)
+    
+    print("=" * 50)
+
+    pdf_path = create_a4_barcode_pdf(barcode_values)
+    csv_path = save_barcode_mapping_csv(barcode_mappings)
+    print(f"Created A4 PDF file: {pdf_path}")
+    print(f"Created mapping CSV: {csv_path}")
+
+    print("=" * 50)
+    print(f"Successfully generated {count} scan-friendly barcodes in A4 PDF format!")
+    print(f"PDF file saved to: {pdf_path}")
+    print(f"Mapping CSV saved to: {csv_path}")

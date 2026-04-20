@@ -1,0 +1,18 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.env.*
+*.env
+.DS_Store
+.idea/
+.vscode/
+dist/
+build/
+.eggs/
+*.egg-info/
+pip-wheel-metadata/
+.pytest_cache/
+# Add or remove as needed for your project
