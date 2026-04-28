@@ -9,7 +9,6 @@ from barcode.writer import ImageWriter
 import os
 import uuid
 import random
-import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -216,7 +215,9 @@ def generate_unique_barcode(
     writer.set_options({
         'module_width': 0.30,   # wider bars -> easier decoding
         'module_height': 14.0,  # taller bars improve scan angle tolerance
-        'font_size': 10,
+        # Keep human-readable text only in PDF, avoid duplicate labels.
+        'write_text': False,
+        'font_size': 0,
         'quiet_zone': 6.0,      # larger margins required by many scanners
         'text_distance': 2.0,
     })
@@ -287,9 +288,10 @@ def get_a4_barcode_capacity() -> int:
 def create_a4_barcode_pdf(
     barcode_values: List[str],
     pdf_filename: Optional[str] = None,
+    title: Optional[str] = None,
 ) -> str:
     """
-    Create a single-page A4 PDF with barcodes laid out in a 3-column grid.
+    Create a multi-page A4 PDF with barcodes laid out in a 3-column grid.
     """
     downloads_folder = get_downloads_folder()
     if pdf_filename is None:
@@ -304,9 +306,21 @@ def create_a4_barcode_pdf(
 
     pdf = canvas.Canvas(pdf_path, pagesize=PDF_PAGE_SIZE)
 
-    for index, barcode_value in enumerate(barcode_values[: rows_per_page * PDF_COLUMNS]):
-        column = index % PDF_COLUMNS
-        row = index // PDF_COLUMNS
+    if title:
+        pdf.setFont("Helvetica-Bold", 11)
+        pdf.drawString(PDF_MARGIN_X, page_height - PDF_MARGIN_Y + 4, title)
+
+    cells_per_page = rows_per_page * PDF_COLUMNS
+    for index, barcode_value in enumerate(barcode_values):
+        if index > 0 and index % cells_per_page == 0:
+            pdf.showPage()
+            if title:
+                pdf.setFont("Helvetica-Bold", 11)
+                pdf.drawString(PDF_MARGIN_X, page_height - PDF_MARGIN_Y + 4, title)
+
+        page_index = index % cells_per_page
+        column = page_index % PDF_COLUMNS
+        row = page_index // PDF_COLUMNS
         x = PDF_MARGIN_X + (column * column_width) + ((column_width - PDF_BARCODE_WIDTH) / 2)
         y_top = page_height - PDF_MARGIN_Y - (row * PDF_CELL_HEIGHT)
         barcode_y = y_top - PDF_BARCODE_HEIGHT
@@ -391,7 +405,15 @@ def save_barcode_mapping_csv(
         csv_filename = f"barcode_mapping_{timestamp}.csv"
 
     csv_path = os.path.join(downloads_folder, csv_filename)
-    fieldnames = ["barcode_token", "long_alphanumeric_data", "bagtype"]
+    fieldnames = [
+        "batch_id",
+        "generated_at",
+        "category_label",
+        "prefix",
+        "bagtype",
+        "barcode_token",
+        "long_alphanumeric_data",
+    ]
 
     with open(csv_path, "w", newline="", encoding="utf-8") as csv_file:
         writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
@@ -401,46 +423,142 @@ def save_barcode_mapping_csv(
     return csv_path
 
 
+def generate_batch_records(
+    label: str,
+    prefix: str,
+    bagtype: str,
+    count: int,
+    batch_id: str,
+    save_to_db: bool = True,
+    chunk_size: int = 100,
+    use_timestamp: bool = True,
+) -> List[dict]:
+    """
+    Generate barcode records in batch and insert to DB in commit chunks.
+    """
+    if count <= 0:
+        return []
+
+    valid_bagtypes = ["B2B", "B2C", "BAIL"]
+    if bagtype not in valid_bagtypes:
+        raise ValueError(f"bagtype must be one of {valid_bagtypes}, got: {bagtype}")
+
+    records: List[dict] = []
+    generated_tokens = set()
+    generated_at = datetime.now().isoformat(timespec="seconds")
+    pending_inserts = 0
+
+    connection = None
+    cursor = None
+    if save_to_db:
+        connection = get_db_connection()
+        cursor = connection.cursor()
+        insert_query = """
+            INSERT INTO barcode_master_table
+            (barcode_id, bagtype, is_active, in_use, current_cycle_id, created_at)
+            VALUES (%s, %s, %s, %s, %s, NOW())
+        """
+
+    try:
+        while len(records) < count:
+            if use_timestamp:
+                unique_id = to_base36(random.randint(0, (36 ** 5) - 1)).zfill(5)
+            else:
+                unique_id = to_base36(uuid.uuid4().int % (36 ** 5)).zfill(5)
+            token = f"{prefix}{unique_id}" if prefix else unique_id
+
+            if token in generated_tokens:
+                print(f"[{label}] Collision in current batch for token {token}; retrying.")
+                continue
+
+            if save_to_db and cursor is not None:
+                try:
+                    cursor.execute(insert_query, (token, bagtype, 1, 0, None))
+                    pending_inserts += 1
+                    if pending_inserts >= chunk_size and connection is not None:
+                        connection.commit()
+                        pending_inserts = 0
+                except Error as db_error:
+                    db_message = str(db_error).lower()
+                    if "duplicate" in db_message or "1062" in db_message:
+                        print(f"[{label}] DB duplicate for token {token}; regenerating.")
+                        continue
+                    print(f"[{label}] DB insert failed for token {token}: {db_error}. Retrying with a new token.")
+                    continue
+
+            generated_tokens.add(token)
+            records.append(
+                {
+                    "batch_id": batch_id,
+                    "generated_at": generated_at,
+                    "category_label": label,
+                    "prefix": prefix,
+                    "bagtype": bagtype,
+                    "barcode_token": token,
+                    "long_alphanumeric_data": generate_long_alphanumeric(length=40),
+                }
+            )
+
+            if len(records) % 25 == 0 or len(records) == count:
+                print(f"[{label}] Generated {len(records)}/{count} barcodes...")
+
+        if save_to_db and connection is not None and pending_inserts > 0:
+            connection.commit()
+
+        return records
+    finally:
+        if cursor:
+            cursor.close()
+        if connection and connection.is_connected():
+            connection.close()
+
+
 if __name__ == "__main__":
-    # Generate only the number of barcodes that fits on one A4 page.
-    count = get_a4_barcode_capacity()
-    bagtype = "B2B"  # Can be changed to "B2C" or "BAIL" as needed
-    print(f"Generating {count} scan-friendly barcodes on one A4 PDF page with bagtype: {bagtype}...")
-    print("=" * 50)
+    # Explicit category mapping so business labels stay decoupled from DB values.
+    # Bale currently maps to bagtype=BAIL by convention.
+    category_plan = [
+        {"label": "OSG", "prefix": "OSG", "bagtype": "B2B", "count": 200},
+    ]
 
-    barcode_values: List[str] = []
-    barcode_mappings: List[dict] = []
+    timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
+    batch_id = f"BATCH_{timestamp}"
+    all_records: List[dict] = []
+    print(f"Starting batch generation: {batch_id}")
+    print("=" * 60)
 
-    for i in range(count):
-        token = generate_unique_barcode_value(
-            use_timestamp=True,
+    for category in category_plan:
+        label = category["label"]
+        prefix = category["prefix"]
+        bagtype = category["bagtype"]
+        count = category["count"]
+
+        print(f"Generating {count} barcodes for {label} (prefix={prefix}, bagtype={bagtype})...")
+        records = generate_batch_records(
+            label=label,
+            prefix=prefix,
             bagtype=bagtype,
+            count=count,
+            batch_id=batch_id,
             save_to_db=True,
+            chunk_size=100,
+            use_timestamp=True,
         )
-        barcode_values.append(token)
+        all_records.extend(records)
 
-        long_data = generate_long_alphanumeric(length=40)
-        barcode_mappings.append(
-            {
-                "barcode_token": token,
-                "long_alphanumeric_data": long_data,
-                "bagtype": bagtype,
-            }
+        values = [record["barcode_token"] for record in records]
+        pdf_name = f"barcodes_{label.lower()}_{count}_{timestamp}.pdf"
+        pdf_path = create_a4_barcode_pdf(
+            values,
+            pdf_filename=pdf_name,
+            title=f"{label} | batch={batch_id} | total={count}",
         )
+        print(f"[{label}] PDF generated: {pdf_path}")
+        print("-" * 60)
 
-        print(f"Barcode {i+1}/{count}: token={token} -> data={long_data}")
-        # Small delay to ensure unique timestamps and reduce collision chance
-        if i < count - 1:
-            time.sleep(0.02)
-    
-    print("=" * 50)
+    csv_name = f"barcode_mapping_{batch_id}.csv"
+    csv_path = save_barcode_mapping_csv(all_records, csv_filename=csv_name)
 
-    pdf_path = create_a4_barcode_pdf(barcode_values)
-    csv_path = save_barcode_mapping_csv(barcode_mappings)
-    print(f"Created A4 PDF file: {pdf_path}")
-    print(f"Created mapping CSV: {csv_path}")
-
-    print("=" * 50)
-    print(f"Successfully generated {count} scan-friendly barcodes in A4 PDF format!")
-    print(f"PDF file saved to: {pdf_path}")
-    print(f"Mapping CSV saved to: {csv_path}")
+    print("=" * 60)
+    print(f"Batch complete: {batch_id}")
+    print(f"Total generated records: {len(all_records)}")
+    print(f"Mapping CSV: {csv_path}")

@@ -22,13 +22,18 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
-from barcode_generator import get_db_connection, get_downloads_folder, to_base36
+try:
+    from barcode_generator import get_db_connection, get_downloads_folder, to_base36
+except ModuleNotFoundError:
+    from b2b_barcode_generator import get_db_connection, get_downloads_folder, to_base36
 
 # Match generate_unique_barcode() in barcode_generator.py for scan reliability.
 IMAGE_WRITER_OPTIONS = {
     "module_width": 0.40,
     "module_height": 7.0,
-    "font_size": 10,
+    # Keep human-readable text only in PDF (drawCentredString), not inside PNG.
+    "write_text": False,
+    "font_size": 0,
     "quiet_zone": 6.0,
     "text_distance": 2.0,
 }
@@ -103,7 +108,6 @@ def create_barcode_pdf(
         x = PDF_MARGIN + (column * column_width) + ((column_width - PDF_IMAGE_WIDTH) / 2)
         y_top = row_top - ((row % (items_per_page // PDF_COLUMNS)) * PDF_CELL_HEIGHT)
         image_y = y_top - PDF_IMAGE_HEIGHT
-        text_y = image_y - PDF_LABEL_GAP
 
         pdf.drawImage(
             ImageReader(record["png_path"]),
@@ -114,8 +118,7 @@ def create_barcode_pdf(
             preserveAspectRatio=True,
             anchor="n",
         )
-        pdf.setFont("Helvetica", 9)
-        pdf.drawCentredString(x + (PDF_IMAGE_WIDTH / 2), text_y, record["barcode_value"])
+        # Intentionally skip PDF label text; barcode image should be the only visual.
 
     pdf.save()
     return pdf_path
