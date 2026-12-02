@@ -16,9 +16,30 @@ from typing import Optional, List
 import csv
 import mysql.connector
 from mysql.connector import Error
-from reportlab.graphics.barcode import code128
+from reportlab.graphics import renderPDF
+from reportlab.graphics.barcode import qr
+from reportlab.graphics.shapes import Drawing
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
+
+
+def load_env_file(env_filename: str = ".env") -> None:
+    env_path = Path(__file__).resolve().parent / env_filename
+    if not env_path.exists():
+        return
+
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+load_env_file()
 
 # Database Configuration - Use environment variables for security
 DB_CONFIG = {
@@ -35,10 +56,9 @@ PDF_PAGE_SIZE = A4
 PDF_MARGIN_X = 24
 PDF_MARGIN_Y = 24
 PDF_COLUMNS = 3
-PDF_BARCODE_WIDTH = 150
-PDF_BARCODE_HEIGHT = 36
+PDF_QR_SIZE = 90
 PDF_LABEL_GAP = 10
-PDF_CELL_HEIGHT = 72
+PDF_CELL_HEIGHT = 120
 
 
 def to_base36(number: int) -> str:
@@ -73,6 +93,51 @@ def get_db_connection():
         raise
 
 
+def resolve_insert_definition(cursor) -> tuple[str, List[str]]:
+    cursor.execute("SHOW COLUMNS FROM barcode_master_table")
+    available_columns = {row[0] for row in cursor.fetchall()}
+
+    columns: List[str] = ["barcode_id", "bagtype", "is_active"]
+
+    in_use_candidates = ["in_use", "is_in_use", "inuse"]
+    selected_in_use = next((col for col in in_use_candidates if col in available_columns), None)
+    if selected_in_use:
+        columns.append(selected_in_use)
+
+    if "current_cycle_id" in available_columns:
+        columns.append("current_cycle_id")
+    if "created_at" in available_columns:
+        columns.append("created_at")
+
+    placeholders = ", ".join(["%s"] * len(columns))
+    query = f"INSERT INTO barcode_master_table ({', '.join(columns)}) VALUES ({placeholders})"
+    return query, columns
+
+
+def build_insert_values(
+    insert_columns: List[str],
+    barcode_id: str,
+    bagtype: str,
+) -> tuple:
+    values = []
+    for column in insert_columns:
+        if column == "barcode_id":
+            values.append(barcode_id)
+        elif column == "bagtype":
+            values.append(bagtype)
+        elif column == "is_active":
+            values.append(1)
+        elif column in {"in_use", "is_in_use", "inuse"}:
+            values.append(0)
+        elif column == "current_cycle_id":
+            values.append(None)
+        elif column == "created_at":
+            values.append(datetime.now())
+        else:
+            values.append(None)
+    return tuple(values)
+
+
 def save_barcode_to_db(
     barcode_id: str,
     bagtype: str,
@@ -104,18 +169,17 @@ def save_barcode_to_db(
         connection = get_db_connection()
         cursor = connection.cursor()
 
-        # SQL query to insert barcode record
-        insert_query = """
-            INSERT INTO barcode_master_table
-            (barcode_id, bagtype, is_active, in_use, current_cycle_id, created_at)
-            VALUES (%s, %s, %s, %s, %s, NOW())
-        """
+        insert_query, insert_columns = resolve_insert_definition(cursor)
+        insert_values = list(build_insert_values(insert_columns, barcode_id, bagtype))
+        for index, column in enumerate(insert_columns):
+            if column == "is_active":
+                insert_values[index] = is_active
+            elif column in {"in_use", "is_in_use", "inuse"}:
+                insert_values[index] = in_use
+            elif column == "current_cycle_id":
+                insert_values[index] = current_cycle_id
 
-        # Execute insert
-        cursor.execute(
-            insert_query,
-            (barcode_id, bagtype, is_active, in_use, current_cycle_id),
-        )
+        cursor.execute(insert_query, tuple(insert_values))
         connection.commit()
 
         # Get the inserted record ID
@@ -277,12 +341,34 @@ def generate_unique_barcode_value(
 
 def get_a4_barcode_capacity() -> int:
     """
-    Return how many barcode cells fit on one A4 page.
+    Return how many QR cells fit on one A4 page.
     """
     _, page_height = PDF_PAGE_SIZE
     usable_height = page_height - (2 * PDF_MARGIN_Y)
     rows = max(1, int(usable_height // PDF_CELL_HEIGHT))
     return rows * PDF_COLUMNS
+
+
+def _draw_qr_with_label(
+    pdf: canvas.Canvas,
+    barcode_value: str,
+    x: float,
+    qr_y: float,
+    qr_size: float,
+) -> None:
+    qr_code = qr.QrCodeWidget(barcode_value)
+    bounds = qr_code.getBounds()
+    width = bounds[2] - bounds[0]
+    height = bounds[3] - bounds[1]
+    drawing = Drawing(
+        qr_size,
+        qr_size,
+        transform=[qr_size / width, 0, 0, qr_size / height, 0, 0],
+    )
+    drawing.add(qr_code)
+    renderPDF.draw(drawing, pdf, x, qr_y)
+    pdf.setFont("Helvetica", 11)
+    pdf.drawCentredString(x + (qr_size / 2), qr_y - PDF_LABEL_GAP, barcode_value)
 
 
 def create_a4_barcode_pdf(
@@ -291,12 +377,12 @@ def create_a4_barcode_pdf(
     title: Optional[str] = None,
 ) -> str:
     """
-    Create a multi-page A4 PDF with barcodes laid out in a 3-column grid.
+    Create a multi-page A4 PDF with QR codes laid out in a 3-column grid.
     """
     downloads_folder = get_downloads_folder()
     if pdf_filename is None:
         timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
-        pdf_filename = f"barcodes_a4_{timestamp}.pdf"
+        pdf_filename = f"barcodes_b2b_{timestamp}.pdf"
 
     pdf_path = os.path.join(downloads_folder, pdf_filename)
     page_width, page_height = PDF_PAGE_SIZE
@@ -321,20 +407,11 @@ def create_a4_barcode_pdf(
         page_index = index % cells_per_page
         column = page_index % PDF_COLUMNS
         row = page_index // PDF_COLUMNS
-        x = PDF_MARGIN_X + (column * column_width) + ((column_width - PDF_BARCODE_WIDTH) / 2)
+        x = PDF_MARGIN_X + (column * column_width) + ((column_width - PDF_QR_SIZE) / 2)
         y_top = page_height - PDF_MARGIN_Y - (row * PDF_CELL_HEIGHT)
-        barcode_y = y_top - PDF_BARCODE_HEIGHT
-        label_y = barcode_y - PDF_LABEL_GAP
+        qr_y = y_top - PDF_QR_SIZE
 
-        barcode = code128.Code128(
-            barcode_value,
-            barWidth=0.8,
-            barHeight=PDF_BARCODE_HEIGHT,
-            humanReadable=False,
-        )
-        barcode.drawOn(pdf, x, barcode_y)
-        pdf.setFont("Helvetica", 9)
-        pdf.drawCentredString(x + (PDF_BARCODE_WIDTH / 2), label_y, barcode_value)
+        _draw_qr_with_label(pdf, barcode_value, x, qr_y, PDF_QR_SIZE)
 
     pdf.save()
     return pdf_path
@@ -450,14 +527,12 @@ def generate_batch_records(
 
     connection = None
     cursor = None
+    insert_query = None
+    insert_columns: List[str] = []
     if save_to_db:
         connection = get_db_connection()
         cursor = connection.cursor()
-        insert_query = """
-            INSERT INTO barcode_master_table
-            (barcode_id, bagtype, is_active, in_use, current_cycle_id, created_at)
-            VALUES (%s, %s, %s, %s, %s, NOW())
-        """
+        insert_query, insert_columns = resolve_insert_definition(cursor)
 
     try:
         while len(records) < count:
@@ -471,9 +546,12 @@ def generate_batch_records(
                 print(f"[{label}] Collision in current batch for token {token}; retrying.")
                 continue
 
-            if save_to_db and cursor is not None:
+            if save_to_db and cursor is not None and insert_query is not None:
                 try:
-                    cursor.execute(insert_query, (token, bagtype, 1, 0, None))
+                    cursor.execute(
+                        insert_query,
+                        build_insert_values(insert_columns, token, bagtype),
+                    )
                     pending_inserts += 1
                     if pending_inserts >= chunk_size and connection is not None:
                         connection.commit()
@@ -517,7 +595,7 @@ if __name__ == "__main__":
     # Explicit category mapping so business labels stay decoupled from DB values.
     # Bale currently maps to bagtype=BAIL by convention.
     category_plan = [
-        {"label": "OSG", "prefix": "OSG", "bagtype": "B2B", "count": 200},
+        {"label": "OSG", "prefix": "OSG", "bagtype": "B2B", "count": 2000},
     ]
 
     timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
@@ -546,11 +624,11 @@ if __name__ == "__main__":
         all_records.extend(records)
 
         values = [record["barcode_token"] for record in records]
-        pdf_name = f"barcodes_{label.lower()}_{count}_{timestamp}.pdf"
+        pdf_name = f"barcodes_b2b_qr_{count}_{timestamp}.pdf"
         pdf_path = create_a4_barcode_pdf(
             values,
             pdf_filename=pdf_name,
-            title=f"{label} | batch={batch_id} | total={count}",
+            title=f"B2B QR | batch={batch_id} | total={count}",
         )
         print(f"[{label}] PDF generated: {pdf_path}")
         print("-" * 60)

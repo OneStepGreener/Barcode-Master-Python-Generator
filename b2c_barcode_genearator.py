@@ -46,10 +46,10 @@ load_env_file()
 
 
 DB_CONFIG = {
-    "host": os.getenv("MYSQL_HOST", "1.7.139.173"),
+    "host": os.getenv("MYSQL_HOST", "172.31.0.27"),
     "user": os.getenv("MYSQL_USER", "OSGCORER"),
     "password": os.getenv("MYSQL_PASSWORD", "OSG@9123"),
-    "database": os.getenv("MYSQL_DB", "osg_database_testing_copy"),
+    "database": os.getenv("MYSQL_DB", "osg_database_testing"),
     "port": int(os.getenv("MYSQL_PORT", 3306)),
     "charset": "utf8mb4",
     "collation": "utf8mb4_unicode_ci",
@@ -60,6 +60,7 @@ PDF_MARGIN_X = 24
 PDF_MARGIN_Y = 24
 PDF_COLUMNS = 3
 PDF_QR_SIZE = 90
+PDF_SINGLE_QR_SIZE = 180
 PDF_LABEL_GAP = 10
 PDF_CELL_HEIGHT = 120
 
@@ -110,10 +111,33 @@ def resolve_insert_definition(cursor) -> tuple[str, List[str]]:
     return query, columns
 
 
+def _draw_qr_with_label(
+    pdf: canvas.Canvas,
+    barcode_value: str,
+    x: float,
+    qr_y: float,
+    qr_size: float,
+) -> None:
+    qr_code = qr.QrCodeWidget(barcode_value)
+    bounds = qr_code.getBounds()
+    width = bounds[2] - bounds[0]
+    height = bounds[3] - bounds[1]
+    drawing = Drawing(
+        qr_size,
+        qr_size,
+        transform=[qr_size / width, 0, 0, qr_size / height, 0, 0],
+    )
+    drawing.add(qr_code)
+    renderPDF.draw(drawing, pdf, x, qr_y)
+    pdf.setFont("Helvetica", 11)
+    pdf.drawCentredString(x + (qr_size / 2), qr_y - PDF_LABEL_GAP, barcode_value)
+
+
 def create_a4_barcode_pdf(
     barcode_values: List[str],
     pdf_filename: str | None = None,
     title: str | None = None,
+    one_per_page: bool = False,
 ) -> str:
     downloads_folder = get_downloads_folder()
     if pdf_filename is None:
@@ -122,6 +146,23 @@ def create_a4_barcode_pdf(
 
     pdf_path = os.path.join(downloads_folder, pdf_filename)
     page_width, page_height = PDF_PAGE_SIZE
+
+    if one_per_page:
+        pdf = canvas.Canvas(pdf_path, pagesize=PDF_PAGE_SIZE)
+        qr_size = PDF_SINGLE_QR_SIZE
+        label_block = 16 + PDF_LABEL_GAP
+        block_height = qr_size + label_block
+
+        for index, barcode_value in enumerate(barcode_values):
+            if index > 0:
+                pdf.showPage()
+
+            x = (page_width - qr_size) / 2
+            qr_y = (page_height + block_height) / 2 - label_block
+            _draw_qr_with_label(pdf, barcode_value, x, qr_y, qr_size)
+
+        pdf.save()
+        return pdf_path
     usable_width = page_width - (2 * PDF_MARGIN_X)
     column_width = usable_width / PDF_COLUMNS
     rows_per_page = max(1, int((page_height - (2 * PDF_MARGIN_Y)) // PDF_CELL_HEIGHT))
@@ -146,17 +187,8 @@ def create_a4_barcode_pdf(
         x = PDF_MARGIN_X + (column * column_width) + ((column_width - PDF_QR_SIZE) / 2)
         y_top = page_height - PDF_MARGIN_Y - (row * PDF_CELL_HEIGHT)
         qr_y = y_top - PDF_QR_SIZE
-        label_y = qr_y - PDF_LABEL_GAP
 
-        qr_code = qr.QrCodeWidget(barcode_value)
-        bounds = qr_code.getBounds()
-        width = bounds[2] - bounds[0]
-        height = bounds[3] - bounds[1]
-        drawing = Drawing(PDF_QR_SIZE, PDF_QR_SIZE, transform=[PDF_QR_SIZE / width, 0, 0, PDF_QR_SIZE / height, 0, 0])
-        drawing.add(qr_code)
-        renderPDF.draw(drawing, pdf, x, qr_y)
-        pdf.setFont("Helvetica", 9)
-        pdf.drawCentredString(x + (PDF_QR_SIZE / 2), label_y, barcode_value)
+        _draw_qr_with_label(pdf, barcode_value, x, qr_y, PDF_QR_SIZE)
 
     pdf.save()
     return pdf_path
@@ -239,7 +271,7 @@ def generate_b2c_records(count: int, use_timestamp: bool = True, chunk_size: int
             connection.close()
 
 
-def run_b2c_generation(count: int = 15) -> tuple[List[str], str]:
+def run_b2c_generation(count: int = 15, one_per_page: bool = False) -> tuple[List[str], str]:
     timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
     batch_id = f"B2C_BATCH_{timestamp}"
     print(f"Starting B2C generation: {batch_id}")
@@ -247,11 +279,13 @@ def run_b2c_generation(count: int = 15) -> tuple[List[str], str]:
     print("=" * 60)
 
     barcode_values = generate_b2c_records(count=count, use_timestamp=True, chunk_size=100)
-    pdf_filename = f"barcodes_b2c_{count}_{timestamp}.pdf"
+    layout = "single" if one_per_page else "grid"
+    pdf_filename = f"barcodes_b2c_{count}_{layout}_{timestamp}.pdf"
     pdf_path = create_a4_barcode_pdf(
         barcode_values,
         pdf_filename=pdf_filename,
-        title=f"B2C | batch={batch_id} | total={count}",
+        title=None,
+        one_per_page=one_per_page,
     )
 
     print("=" * 60)
